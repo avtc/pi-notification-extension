@@ -203,21 +203,11 @@ function formatToTelegramHtml(markdown: string): string {
   // Escape the rest
   result = escapeHtml(result);
 
-  // Basic markdown → HTML conversions (Telegram supports a subset of HTML tags)
+  // Basic markdown → HTML conversions.
+  // Keep this intentionally minimal because Telegram's HTML parser is strict.
+  // (Malformed nesting causes: "can't parse entities: Unmatched end tag ...")
   result = result.replace(/^#{1,6} (.+)$/gm, "<b>$1</b>");
   result = result.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
-  result = result.replace(/~~([^~\n]+)~~/g, "<s>$1</s>");
-
-  // Italics: avoid matching **bold**
-  result = result.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<i>$2</i>");
-  result = result.replace(/(^|[^_])_([^_\n]+)_(?!_)/g, "$1<i>$2</i>");
-
-  // Links [text](url)
-  result = result.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, text: string, url: string) => {
-    const safeUrl = escapeHtml(url);
-    const safeText = text;
-    return `<a href=\"${safeUrl}\">${safeText}</a>`;
-  });
 
   // Bullets
   result = result.replace(/^(?:- |\* )/gm, "• ");
@@ -353,6 +343,64 @@ function buildTelegramMessage(ctx: ExtensionContext, messages: unknown[], settin
   return rebuilt.length <= maxLen ? rebuilt : rebuilt.slice(0, maxLen - 20).trim() + "\n...(truncated)";
 }
 
+function buildTelegramPlainMessage(ctx: ExtensionContext, messages: unknown[], settings: JsonObject, maxLen: number): string {
+  const header = ctx.sessionManager.getHeader();
+  const sessionId = ctx.sessionManager.getSessionId();
+  const sessionIdShort = sessionId ? sessionId.slice(0, 8) : "";
+  const leafId = ctx.sessionManager.getLeafId();
+
+  const includePrompt = getSetting(settings, "notifications.telegram.includePrompt", false);
+  const includeToolErrors = getSetting(settings, "notifications.telegram.includeToolErrors", true);
+  const includeLeaf = getSetting(settings, "notifications.telegram.includeLeaf", false);
+  const includeStarted = getSetting(settings, "notifications.telegram.includeStarted", false);
+
+  const firstUser = includePrompt ? findFirstByRole(messages, "user") : undefined;
+  const lastAssistant = findLastByRole(messages, "assistant");
+
+  const prompt = firstUser ? truncateText(extractText(firstUser), 900) : "";
+  const answerRaw = lastAssistant ? extractText(lastAssistant) : "";
+
+  const toolErrors = includeToolErrors ? collectToolErrors(messages, 3) : [];
+
+  const resumeHint = sessionIdShort ? `pi --session ${sessionIdShort}` : "";
+
+  const lines: string[] = [];
+  lines.push(`Pi is ready${sessionIdShort ? ` • ${sessionIdShort}` : ""}`);
+  if (sessionId) lines.push(`session: ${sessionId}`);
+  lines.push(`cwd: ${ctx.cwd}`);
+  if (includeLeaf && leafId) lines.push(`leaf: ${String(leafId)}`);
+  if (includeStarted && header?.timestamp) lines.push(`started: ${header.timestamp}`);
+  if (resumeHint) lines.push(`resume: ${resumeHint}`);
+
+  if (prompt) {
+    lines.push("");
+    lines.push("Prompt");
+    lines.push(prompt);
+  }
+
+  if (toolErrors.length > 0) {
+    lines.push("");
+    lines.push("Tool errors");
+    for (const err of toolErrors) {
+      lines.push(`${err.tool}: ${err.text}`);
+    }
+  }
+
+  lines.push("");
+  lines.push("Last answer");
+
+  const preMax = Math.max(800, maxLen - lines.join("\n").length - 50);
+  const answer = truncateText(answerRaw || "(no assistant output)", preMax);
+  lines.push(answer);
+
+  const joined = lines.join("\n").trim();
+  if (joined.length <= maxLen) return joined;
+
+  const tighterAnswer = truncateText(answerRaw || "(no assistant output)", Math.max(200, preMax - 800));
+  const rebuilt = [...lines.slice(0, -1), tighterAnswer].join("\n").trim();
+  return rebuilt.length <= maxLen ? rebuilt : rebuilt.slice(0, maxLen - 20).trim() + "\n...(truncated)";
+}
+
 export default function (pi: ExtensionAPI) {
   async function ringBell(ctx: ExtensionContext, settings: JsonObject) {
     // Many terminals (including Alacritty) don't do an audible bell. We still emit BEL,
@@ -374,7 +422,11 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  async function sendTelegram(html: string, ctx: ExtensionContext, settings: JsonObject) {
+  async function sendTelegram(
+    payload: { html: string; text: string },
+    ctx: ExtensionContext,
+    settings: JsonObject,
+  ) {
     const enableTelegram = getSetting(settings, "notifications.telegram.enabled", false);
     if (!enableTelegram) return;
 
@@ -397,12 +449,12 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    const result = await telegramCall<{ message_id: number }>({
+    const htmlResult = await telegramCall<{ message_id: number }>({
       token: telegramToken,
       method: "sendMessage",
       body: {
         chat_id: telegramChatId,
-        text: html,
+        text: payload.html,
         parse_mode: "HTML",
         disable_web_page_preview: true,
       },
@@ -410,10 +462,33 @@ export default function (pi: ExtensionAPI) {
       family: forceIpv4 ? 4 : undefined,
     });
 
-    if (!result.ok) {
-      const code = result.error_code ? ` (code ${result.error_code})` : "";
-      throw new Error(`${result.description || "Unknown Telegram error"}${code}`);
+    if (htmlResult.ok) return;
+
+    const htmlDesc = htmlResult.description || "Unknown Telegram error";
+    const htmlCode = htmlResult.error_code ? ` (code ${htmlResult.error_code})` : "";
+
+    // If HTML parsing fails, fall back to plain text so notifications still get delivered.
+    if (htmlResult.error_code === 400 && htmlDesc.includes("can't parse entities")) {
+      const plainResult = await telegramCall<{ message_id: number }>({
+        token: telegramToken,
+        method: "sendMessage",
+        body: {
+          chat_id: telegramChatId,
+          text: payload.text,
+          disable_web_page_preview: true,
+        },
+        timeoutMs,
+        family: forceIpv4 ? 4 : undefined,
+      });
+
+      if (plainResult.ok) return;
+
+      const plainDesc = plainResult.description || "Unknown Telegram error";
+      const plainCode = plainResult.error_code ? ` (code ${plainResult.error_code})` : "";
+      throw new Error(`Telegram send failed (HTML parse error fallback): ${htmlDesc}${htmlCode}; plain: ${plainDesc}${plainCode}`);
     }
+
+    throw new Error(`${htmlDesc}${htmlCode}`);
   }
 
   // Notify once per agent loop (one user prompt), not once per turn.
@@ -428,10 +503,11 @@ export default function (pi: ExtensionAPI) {
       await ringBell(ctx, settings);
     }
 
-    const message = buildTelegramMessage(ctx, event.messages as unknown[], settings, 3900);
+    const htmlMessage = buildTelegramMessage(ctx, event.messages as unknown[], settings, 3900);
+    const plainMessage = buildTelegramPlainMessage(ctx, event.messages as unknown[], settings, 3900);
 
     try {
-      await sendTelegram(message, ctx, settings);
+      await sendTelegram({ html: htmlMessage, text: plainMessage }, ctx, settings);
     } catch (error: unknown) {
       const err = error instanceof Error ? error.message : String(error);
       ctx.ui.notify(`Telegram notification failed: ${err}`, "error");
@@ -486,7 +562,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       try {
-        await sendTelegram("<b>Pi test notification</b>", ctx, settings);
+        await sendTelegram({ html: "<b>Pi test notification</b>", text: "Pi test notification" }, ctx, settings);
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
         ctx.ui.notify(`Telegram notification failed: ${message}`, "error");

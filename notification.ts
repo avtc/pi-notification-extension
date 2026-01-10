@@ -222,12 +222,14 @@ function formatToTelegramHtml(markdown: string): string {
   // Bullets
   result = result.replace(/^(?:- |\* )/gm, "• ");
 
-  // Restore code placeholders
-  codeBlocks.forEach((block, index) => {
-    result = result.replace(`%%CODEBLOCK_${index}%%`, block);
+  // Restore code placeholders (use regex so we don't depend on exact placeholder formatting)
+  result = result.replace(/%%CODEBLOCK_?(\d+)%%/g, (_m, i: string) => {
+    const index = Number(i);
+    return Number.isFinite(index) && codeBlocks[index] ? codeBlocks[index] : _m;
   });
-  inlineCodes.forEach((code, index) => {
-    result = result.replace(`%%INLINECODE_${index}%%`, code);
+  result = result.replace(/%%INLINECODE_?(\d+)%%/g, (_m, i: string) => {
+    const index = Number(i);
+    return Number.isFinite(index) && inlineCodes[index] ? inlineCodes[index] : _m;
   });
 
   return result.trim();

@@ -164,7 +164,12 @@ async function telegramCall<T>(options: {
 }
 
 function escapeHtml(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function truncateText(text: string, maxLength: number): string {
@@ -183,8 +188,7 @@ function formatToTelegramHtml(markdown: string): string {
   result = result.replace(/```(\w*)\n?([\s\S]*?)```/g, (_m, lang: string, code: string) => {
     const index = codeBlocks.length;
     const escapedCode = escapeHtml(String(code ?? "").trim());
-    const classAttr = lang ? ` class=\"language-${escapeHtml(lang)}\"` : "";
-    codeBlocks.push(`<pre><code${classAttr}>${escapedCode}</code></pre>`);
+    codeBlocks.push(`<pre><code>${escapedCode}</code></pre>`);
     return `%%CODEBLOCK_${index}%%`;
   });
 

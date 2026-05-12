@@ -401,6 +401,14 @@ function buildTelegramPlainMessage(ctx: ExtensionContext, messages: unknown[], s
   return rebuilt.length <= maxLen ? rebuilt : rebuilt.slice(0, maxLen - 20).trim() + "\n...(truncated)";
 }
 
+/**
+ * Regex matching Pi's internal retryable error detection.
+ * When the last assistant message in agent_end has stopReason "error" matching this pattern,
+ * Pi will auto-retry — we must not send a notification between attempts.
+ */
+const RETRYABLE_ERROR_RE =
+    /overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|network.?error|connection.?error|connection.?refused|connection.?lost|websocket.?closed|websocket.?error|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|ended without|http2 request did not get a response|timed? out|timeout|terminated|retry delay/i;
+
 export default function (pi: ExtensionAPI) {
   async function ringBell(ctx: ExtensionContext, settings: JsonObject) {
     // Many terminals (including Alacritty) don't do an audible bell. We still emit BEL,
@@ -495,6 +503,19 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_end", async (event, ctx) => {
     // If we're not idle, it's probably mid-stream; avoid noisy notifications.
     if (!ctx.isIdle()) return;
+
+    // Don't send notification if Pi will auto-retry — the agent hasn't truly finished.
+    // Pi emits agent_end before its own retry check, so we must detect this ourselves.
+    // The next agent_end (after retry succeeds or exhausts attempts) will send the notification.
+    const lastAssistant = findLastByRole(event.messages, "assistant");
+    if (
+      lastAssistant
+      && lastAssistant.stopReason === "error"
+      && lastAssistant.errorMessage
+      && RETRYABLE_ERROR_RE.test(String(lastAssistant.errorMessage))
+    ) {
+      return;
+    }
 
     const { settings } = loadMergedSettings(ctx.cwd, ctx);
     const enableBell = getSetting(settings, "notifications.bell", true);
